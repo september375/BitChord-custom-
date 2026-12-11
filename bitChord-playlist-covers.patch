@@ -1,0 +1,243 @@
+diff --git a/app/src/main/java/com/music/bitchord/data/CustomPlaylistCovers.kt b/app/src/main/java/com/music/bitchord/data/CustomPlaylistCovers.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/music/bitchord/data/CustomPlaylistCovers.kt
+@@ -0,0 +1,112 @@
++package com.music.bitchord.data
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.ImageDecoder
++import android.net.Uri
++import android.os.Build
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import java.io.File
++import java.security.MessageDigest
++
++/** Custom covers belong to this device, not to YouTube Music or Spotify. */
++object CustomPlaylistCovers {
++    private const val PREFS = "bitchord_custom_playlist_covers"
++    private val lock = Any()
++    private val mutableCovers = MutableStateFlow<Map<String, String>>(emptyMap())
++    val covers = mutableCovers.asStateFlow()
++    private var initialized = false
++
++    fun init(context: Context) = synchronized(lock) {
++        if (initialized) return@synchronized
++        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++        mutableCovers.value = prefs.all.mapNotNull { (id, path) ->
++            val file = (path as? String)?.let(::File)
++            if (file != null && file.isFile) id to Uri.fromFile(file).toString() else null
++        }.toMap()
++        initialized = true
++    }
++
++    /** Call from Dispatchers.IO. The gallery URI never needs to remain valid. */
++    fun save(context: Context, browseId: String, selected: Uri) {
++        require(browseId.isNotBlank())
++        val app = context.applicationContext
++        init(app)
++        val bitmap = decode(app, selected)
++            ?: throw IllegalArgumentException("Selected picture could not be decoded")
++        val directory = File(app.filesDir, "playlist_covers")
++        if (!directory.isDirectory && !directory.mkdirs()) {
++            bitmap.recycle()
++            throw IllegalStateException("Cannot create playlist cover directory")
++        }
++        val key = MessageDigest.getInstance("SHA-256")
++            .digest(browseId.toByteArray(Charsets.UTF_8))
++            .joinToString("") { "%02x".format(it) }
++        val destination = File(directory, "${key}_${System.nanoTime()}.jpg")
++        try {
++            destination.outputStream().buffered().use { stream ->
++                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 90, stream)) {
++                    throw IllegalStateException("Could not save selected picture")
++                }
++            }
++        } catch (error: Exception) {
++            destination.delete()
++            throw error
++        } finally {
++            bitmap.recycle()
++        }
++        synchronized(lock) {
++            val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++            val previous = prefs.getString(browseId, null)
++            // commit() is intentional: don't report success until it is on disk.
++            if (!prefs.edit().putString(browseId, destination.absolutePath).commit()) {
++                destination.delete()
++                throw IllegalStateException("Could not persist playlist cover")
++            }
++            mutableCovers.value = mutableCovers.value +
++                (browseId to Uri.fromFile(destination).toString())
++            if (previous != null && File(previous).parentFile == directory) File(previous).delete()
++        }
++    }
++
++    fun reset(context: Context, browseId: String) = synchronized(lock) {
++        init(context)
++        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
++        val previous = prefs.getString(browseId, null)
++        if (!prefs.edit().remove(browseId).commit()) {
++            throw IllegalStateException("Could not reset playlist cover")
++        }
++        mutableCovers.value = mutableCovers.value - browseId
++        if (previous != null) {
++            val directory = File(context.applicationContext.filesDir, "playlist_covers")
++            if (File(previous).parentFile == directory) File(previous).delete()
++        }
++    }
++
++    private fun decode(context: Context, uri: Uri): Bitmap? {
++        val resolver = context.contentResolver
++        if (Build.VERSION.SDK_INT >= 28) {
++            return ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)) { decoder, info, _ ->
++                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
++                val width = info.size.width
++                val height = info.size.height
++                val maximum = maxOf(width, height)
++                if (maximum > 1024) {
++                    decoder.setTargetSize(
++                        (width.toLong() * 1024 / maximum).toInt().coerceAtLeast(1),
++                        (height.toLong() * 1024 / maximum).toInt().coerceAtLeast(1),
++                    )
++                }
++            }
++        }
++        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
++        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
++        var sample = 1
++        while (maxOf(options.outWidth, options.outHeight) / sample > 1024) sample *= 2
++        options.inJustDecodeBounds = false
++        options.inSampleSize = sample
++        return resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
++    }
++}
+diff --git a/app/src/main/java/com/music/bitchord/MainActivity.kt b/app/src/main/java/com/music/bitchord/MainActivity.kt
+--- a/app/src/main/java/com/music/bitchord/MainActivity.kt
++++ b/app/src/main/java/com/music/bitchord/MainActivity.kt
+@@ -362,3 +362,4 @@
+ import com.music.bitchord.data.LocalGroups
+-import com.music.bitchord.data.OfflinePlaylists
++import com.music.bitchord.data.OfflinePlaylists
++import com.music.bitchord.data.CustomPlaylistCovers
+ import com.music.bitchord.data.toGroup
+@@ -566,4 +567,25 @@
+ ) {
+-    val context = LocalContext.current
+-    val clipboard = LocalClipboardManager.current
++    val context = LocalContext.current
++    remember(context.applicationContext) { CustomPlaylistCovers.init(context); true }
++    val playlistCovers by CustomPlaylistCovers.covers.collectAsStateWithLifecycle()
++    val coverPickerScope = rememberCoroutineScope()
++    var coverPickerTarget by rememberSaveable { mutableStateOf<String?>(null) }
++    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
++        val id = coverPickerTarget
++        coverPickerTarget = null
++        if (uri != null && id != null) {
++            coverPickerScope.launch {
++                val result = withContext(Dispatchers.IO) {
++                    runCatching { CustomPlaylistCovers.save(context, id, uri) }
++                }
++                Toast.makeText(
++                    context,
++                    if (result.isSuccess) context.getString(R.string.playlist_cover_updated)
++                    else context.getString(R.string.playlist_cover_failed),
++                    Toast.LENGTH_SHORT,
++                ).show()
++            }
++        }
++    }
++    val clipboard = LocalClipboardManager.current
+     val hazeState = remember { HazeState() }
+@@ -1026,3 +1048,8 @@
+     val offlinePlaylists by OfflinePlaylists.playlists.collectAsStateWithLifecycle()
+-    val offlinePlaylistGroups = remember(offlinePlaylists) { offlinePlaylists.map { it.toGroup() } }
++    val offlinePlaylistGroups = remember(offlinePlaylists, playlistCovers) {
++        offlinePlaylists.map { playlist ->
++            val group = playlist.toGroup()
++            group.copy(thumbnailUrl = playlistCovers[playlist.browseId] ?: group.thumbnailUrl)
++        }
++    }
+     val likeStatusOf: (Song) -> LikeStatus = { song ->
+@@ -1073,3 +1100,4 @@
+             subtitle = stringResource(R.string.local_playlist_subtitle, playlist.songs.size),
+-            thumbnailUrl = playlist.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
++            thumbnailUrl = playlistCovers[playlist.browseId]
++                ?: playlist.songs.firstOrNull { !it.thumbnailUrl.isNullOrBlank() }?.thumbnailUrl,
+             videoId = null,
+@@ -3444,4 +3472,6 @@
+                             val reordering = reorderTarget?.takeIf { it.browseId == page.browseId }
+-                            DetailScreen(
+-                                page = page,
++                            DetailScreen(
++                                page = page.copy(
++                                    thumbnailUrl = playlistCovers[page.browseId] ?: page.thumbnailUrl,
++                                ),
+                                 currentSong = player.song,
+@@ -5526,3 +5556,29 @@
+                 },
+-                onRename = playlist?.let { p ->
++                onChangeCover = target.browseId?.takeIf {
++                    target.type == BrowseType.PLAYLIST &&
++                        (playlist != null || offlineEditable != null || importEditable != null)
++                }?.let { id ->
++                    {
++                        browseActions = null
++                        coverPickerTarget = id
++                        coverPicker.launch("image/*")
++                    }
++                },
++                onResetCover = target.browseId?.takeIf {
++                    target.type == BrowseType.PLAYLIST && playlistCovers[it] != null &&
++                        (playlist != null || offlineEditable != null || importEditable != null)
++                }?.let { id ->
++                    {
++                        browseActions = null
++                        coverPickerScope.launch {
++                            val result = withContext(Dispatchers.IO) {
++                                runCatching { CustomPlaylistCovers.reset(context, id) }
++                            }
++                            if (result.isFailure) Toast.makeText(
++                                context, R.string.playlist_cover_failed, Toast.LENGTH_SHORT,
++                            ).show()
++                        }
++                    }
++                },
++                onRename = playlist?.let { p ->
+                     { name: String ->
+diff --git a/app/src/main/java/com/music/bitchord/ui/components/BrowseActionsMenu.kt b/app/src/main/java/com/music/bitchord/ui/components/BrowseActionsMenu.kt
+--- a/app/src/main/java/com/music/bitchord/ui/components/BrowseActionsMenu.kt
++++ b/app/src/main/java/com/music/bitchord/ui/components/BrowseActionsMenu.kt
+@@ -130,3 +130,5 @@
+     onTogglePin: (() -> Unit)? = null,
+-    onRename: ((String) -> Unit)? = null,
++    onRename: ((String) -> Unit)? = null,
++    onChangeCover: (() -> Unit)? = null,
++    onResetCover: (() -> Unit)? = null,
+     /**
+@@ -263,3 +265,9 @@
+             }
+-            if (onRename != null) {
++            onChangeCover?.let {
++                ActionRow(SfIcons.Pencil, stringResource(R.string.change_playlist_cover), onClick = it)
++            }
++            onResetCover?.let {
++                ActionRow(SfIcons.Trash, stringResource(R.string.reset_playlist_cover), onClick = it)
++            }
++            if (onRename != null) {
+                 ActionRow(SfIcons.Pencil, stringResource(R.string.rename)) {
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,3 +1,7 @@
+ <resources>
+-    <string name="app_name">BitChord</string>
++    <string name="app_name">BitChord</string>
++    <string name="change_playlist_cover">Change playlist cover</string>
++    <string name="reset_playlist_cover">Reset playlist cover</string>
++    <string name="playlist_cover_updated">Playlist cover updated</string>
++    <string name="playlist_cover_failed">Could not save playlist cover</string>
+     <string name="playback_channel_name">Now playing</string>
