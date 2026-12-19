@@ -1,0 +1,600 @@
+name: BitChord Plus APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply BitChord Plus to the runner only
+        run: |
+          cat > "$RUNNER_TEMP/plus.patch" <<'PLUS_END'
+          diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+          index 14871b6..e6d2b83 100644
+          --- a/app/build.gradle.kts
+          +++ b/app/build.gradle.kts
+          @@ -96,6 +96,9 @@ android {
+           
+                   testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+           
+          +        val metaId = System.getenv("META_APP_ID").orEmpty().filter { it.isDigit() }
+          +        buildConfigField("String", "PLUS_META_APP_ID", "\"$metaId\"")
+          +
+                   // Last.fm credentials are supplied locally and never committed.
+                   buildConfigField("String", "LASTFM_API_KEY", "\"${lastfmApiKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+                   buildConfigField("String", "LASTFM_SECRET", "\"${lastfmSecret.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+          @@ -144,8 +147,8 @@ android {
+               productFlavors {
+                   create("dev") {
+                       dimension = "env"
+          -            applicationId = "com.dev.bitchord"
+          -            resValue("string", "app_name", "BitChord Dev")
+          +            applicationId = "com.music.bitchord.plus"
+          +            resValue("string", "app_name", "BitChord Plus")
+                   }
+                   create("prod") {
+                       dimension = "env"
+          @@ -513,10 +516,10 @@ val verifyDevInstall = tasks.register("verifyDevInstall") {
+                       .drop(1)
+                       .mapNotNull { line -> line.split('\t').takeIf { it.size == 2 && it[1] == "device" }?.get(0) }
+                   serials.forEach { serial ->
+          -            logger.lifecycle("verifyDevInstall: compiling com.dev.bitchord on $serial")
+          +            logger.lifecycle("verifyDevInstall: compiling com.music.bitchord.plus on $serial")
+                       ProcessBuilder(
+                           adbPath, "-s", serial, "shell", "cmd", "package", "compile",
+          -                "-m", "verify", "-f", "com.dev.bitchord",
+          +                "-m", "verify", "-f", "com.music.bitchord.plus",
+                       ).inheritIO().start().waitFor()
+                   }
+               }
+          diff --git a/app/src/dev/AndroidManifest.xml b/app/src/dev/AndroidManifest.xml
+          index ee07d6c..fa67fc6 100644
+          --- a/app/src/dev/AndroidManifest.xml
+          +++ b/app/src/dev/AndroidManifest.xml
+          @@ -3,7 +3,7 @@
+               xmlns:tools="http://schemas.android.com/tools">
+           
+               <application
+          -        android:label="BitChord Dev"
+          +        android:label="BitChord Plus"
+                   android:usesCleartextTraffic="true"
+                   tools:replace="android:label,android:usesCleartextTraffic" />
+           </manifest>
+          diff --git a/app/src/main/java/com/music/bitchord/ui/components/SongActionsMenu.kt b/app/src/main/java/com/music/bitchord/ui/components/SongActionsMenu.kt
+          index 5ecb1e3..4b4a611 100644
+          --- a/app/src/main/java/com/music/bitchord/ui/components/SongActionsMenu.kt
+          +++ b/app/src/main/java/com/music/bitchord/ui/components/SongActionsMenu.kt
+          @@ -240,6 +240,13 @@ fun SongActionsMenu(
+                       }
+                   }
+           
+          +        if (startsGroup()) IosMenuSeparator()
+          +        com.music.bitchord.ui.plus.SongStory(
+          +            song.title, song.artist, song.thumbnailUrl, song.albumId
+          +        ) { show ->
+          +            ActionRow(icon = SfIcons.Share, label = "Share to Story", onClick = show)
+          +        }
+          +
+                   // Leads the list whenever it's available: which recording is playing
+                   // is the one question that has to be answered before any of the rows
+                   // below mean anything — there is no point rating, queueing or
+          diff --git a/app/src/main/java/com/music/bitchord/ui/plus/Plus.kt b/app/src/main/java/com/music/bitchord/ui/plus/Plus.kt
+          new file mode 100644
+          index 0000000..1849ca8
+          --- /dev/null
+          +++ b/app/src/main/java/com/music/bitchord/ui/plus/Plus.kt
+          @@ -0,0 +1,213 @@
+          +package com.music.bitchord.ui.plus
+          +
+          +import android.content.*
+          +import android.content.pm.ShortcutInfo
+          +import android.content.pm.ShortcutManager
+          +import android.graphics.Bitmap
+          +import android.graphics.Canvas
+          +import android.graphics.Paint
+          +import android.graphics.Rect
+          +import android.graphics.drawable.Icon
+          +import android.net.Uri
+          +import android.widget.Toast
+          +import androidx.activity.compose.rememberLauncherForActivityResult
+          +import androidx.activity.result.contract.ActivityResultContracts
+          +import androidx.compose.foundation.*
+          +import androidx.compose.foundation.layout.*
+          +import androidx.compose.foundation.shape.RoundedCornerShape
+          +import androidx.compose.material3.*
+          +import androidx.compose.runtime.*
+          +import androidx.compose.ui.Alignment
+          +import androidx.compose.ui.Modifier
+          +import androidx.compose.ui.graphics.Brush
+          +import androidx.compose.ui.graphics.Color
+          +import androidx.compose.ui.graphics.asImageBitmap
+          +import androidx.compose.ui.platform.LocalContext
+          +import androidx.compose.ui.unit.dp
+          +import androidx.compose.ui.window.Dialog
+          +import coil3.imageLoader
+          +import coil3.request.ImageRequest
+          +import coil3.request.allowHardware
+          +import coil3.toBitmap
+          +import kotlinx.coroutines.*
+          +import java.io.File
+          +import java.util.UUID
+          +
+          +internal fun Context.notice(message: String) =
+          +    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+          +
+          +private fun Context.covers() = getSharedPreferences("plus.covers", Context.MODE_PRIVATE)
+          +
+          +@Composable
+          +internal fun savedCover(key: String?): File? {
+          +    val context = LocalContext.current
+          +    val prefs = context.covers()
+          +    fun lookup() = key?.let { prefs.getString(it, null) }?.let {
+          +        File(context.filesDir, it).takeIf { f -> f.isFile }
+          +    }
+          +    var file by remember(key) { mutableStateOf(lookup()) }
+          +    DisposableEffect(key, prefs) {
+          +        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
+          +            if (changed == key) file = lookup()
+          +        }
+          +        prefs.registerOnSharedPreferenceChangeListener(listener)
+          +        file = lookup()
+          +        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+          +    }
+          +    return file
+          +}
+          +
+          +private suspend fun Context.save(key: String, bitmap: Bitmap?) = withContext(Dispatchers.IO) {
+          +    val prefs = covers()
+          +    val old = prefs.getString(key, null)
+          +    val next = bitmap?.let {
+          +        val file = File(filesDir, "plus-${UUID.randomUUID()}.jpg")
+          +        file.outputStream().use { out -> check(it.compress(Bitmap.CompressFormat.JPEG, 95, out)) }
+          +        file.name
+          +    }
+          +    check(prefs.edit().putString(key, next).commit())
+          +    old?.let { File(filesDir, it).delete() }
+          +}
+          +
+          +private fun Context.pin(bitmap: Bitmap) {
+          +    val manager = getSystemService(ShortcutManager::class.java)
+          +    if (manager == null || !manager.isRequestPinShortcutSupported) {
+          +        notice("This launcher does not support pinned shortcuts.")
+          +        return
+          +    }
+          +    val launch = Intent(this, com.music.bitchord.MainActivity::class.java).setAction(Intent.ACTION_VIEW)
+          +    val shortcut = ShortcutInfo.Builder(this, "plus-photo").setShortLabel("BitChord Plus")
+          +        .setIcon(Icon.createWithBitmap(Bitmap.createScaledBitmap(bitmap, 192, 192, true)))
+          +        .setIntent(launch).build()
+          +    if (manager.pinnedShortcuts.any { it.id == shortcut.id }) {
+          +        if (!manager.updateShortcuts(listOf(shortcut))) notice("Could not update shortcut.")
+          +    } else if (!manager.requestPinShortcut(shortcut, null)) notice("Shortcut request declined.")
+          +}
+          +
+          +@Composable
+          +internal fun Glass(close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+          +    Dialog(onDismissRequest = close) {
+          +        val shape = RoundedCornerShape(30.dp)
+          +        Surface(shape = shape, color = Color(0xF51B1926), contentColor = Color.White) {
+          +            Column(Modifier.fillMaxWidth().background(Brush.linearGradient(
+          +                listOf(Color(0x484D89CF), Color.Transparent, Color(0x355D3269))))
+          +                .border(1.dp, Color.White.copy(alpha = .21f), shape)
+          +                .verticalScroll(rememberScrollState()).padding(16.dp),
+          +                horizontalAlignment = Alignment.CenterHorizontally,
+          +                verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
+          +        }
+          +    }
+          +}
+          +
+          +@Composable
+          +internal fun Artwork(model: Any?, ready: @Composable (Bitmap) -> Unit) {
+          +    val context = LocalContext.current
+          +    var failed by remember(model) { mutableStateOf(false) }
+          +    val bitmap by produceState<Bitmap?>(null, model) {
+          +        value = null
+          +        try {
+          +            value = withContext(Dispatchers.IO) {
+          +                val request = ImageRequest.Builder(context).data(model).size(1500, 1500)
+          +                    .allowHardware(false).build()
+          +                context.imageLoader.execute(request).image?.toBitmap()
+          +            }
+          +            failed = value == null
+          +        } catch (e: CancellationException) { throw e }
+          +        catch (_: Exception) { failed = true }
+          +    }
+          +    val image = bitmap
+          +    when {
+          +        image != null -> ready(image)
+          +        failed -> Text("Couldn’t load artwork. Choose a photo instead.")
+          +        else -> CircularProgressIndicator()
+          +    }
+          +}
+          +
+          +@Composable
+          +internal fun ReleaseTools(id: String, title: String, credit: String, meta: String,
+          +                          model: Any?, custom: Boolean, ink: Color) {
+          +    val context = LocalContext.current
+          +    val scope = rememberCoroutineScope()
+          +    var mode by remember(id) { mutableStateOf("") }
+          +    var photo by remember(id) { mutableStateOf<Uri?>(null) }
+          +    var busy by remember { mutableStateOf(false) }
+          +    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
+          +        photo = it
+          +    }
+          +    fun saveCover(image: Bitmap?) {
+          +        if (busy) return
+          +        busy = true
+          +        scope.launch {
+          +            try {
+          +                context.save(id, image)
+          +                mode = ""
+          +                photo = null
+          +            } catch (e: CancellationException) { throw e }
+          +            catch (_: Exception) { context.notice("Couldn’t save your cover.") }
+          +            finally { busy = false }
+          +        }
+          +    }
+          +    Row(Modifier.padding(top = 12.dp).background(ink.copy(alpha = .09f), RoundedCornerShape(32.dp))
+          +        .border(1.dp, ink.copy(alpha = .16f), RoundedCornerShape(32.dp))) {
+          +        TextButton(onClick = { mode = "cover" }) { Text("Edit cover", color = ink) }
+          +        TextButton(onClick = { mode = "story" }) { Text("Share to Story", color = ink) }
+          +    }
+          +    if (mode == "story") {
+          +        Story(title, credit, meta, model) { mode = "" }
+          +    } else if (mode.isNotEmpty()) {
+          +        fun close() { photo = null; mode = "" }
+          +        Glass(::close) {
+          +            Text("BitChord Plus", style = MaterialTheme.typography.titleLarge)
+          +            val source = photo
+          +            if (source == null) {
+          +                Button(onClick = { mode = "cover"; picker.launch("image/*") }) { Text("Choose cover") }
+          +                if (custom) Button(enabled = !busy, onClick = { saveCover(null) }) { Text("Restore original") }
+          +                HorizontalDivider()
+          +                Text("Personalise your home screen")
+          +                Button(onClick = { mode = "icon"; picker.launch("image/*") }) { Text("Create photo shortcut") }
+          +                Text("Keeps the app drawer icon unchanged.", style = MaterialTheme.typography.bodySmall)
+          +            } else Artwork(source) { image ->
+          +                var zoom by remember { mutableFloatStateOf(1f) }
+          +                var x by remember { mutableFloatStateOf(.5f) }
+          +                var y by remember { mutableFloatStateOf(.5f) }
+          +                val area = cropRect(image, zoom, x, y)
+          +                val preview = remember(image) { image.asImageBitmap() }
+          +                androidx.compose.foundation.Canvas(Modifier.size(210.dp)) {
+          +                    drawImage(preview, androidx.compose.ui.unit.IntOffset(area.left, area.top),
+          +                        androidx.compose.ui.unit.IntSize(area.width(), area.height()),
+          +                        androidx.compose.ui.unit.IntOffset.Zero,
+          +                        androidx.compose.ui.unit.IntSize(size.width.toInt(), size.height.toInt()))
+          +                }
+          +                Text("Zoom")
+          +                Slider(zoom, { zoom = it }, valueRange = 1f..3f)
+          +                Text("Horizontal position")
+          +                Slider(x, { x = it })
+          +                Text("Vertical position")
+          +                Slider(y, { y = it })
+          +                Button(enabled = !busy, onClick = {
+          +                    try {
+          +                        val result = Bitmap.createBitmap(1080, 1080, Bitmap.Config.ARGB_8888)
+          +                        Canvas(result).drawBitmap(image, area, Rect(0, 0, 1080, 1080), Paint(Paint.FILTER_BITMAP_FLAG))
+          +                        if (mode == "icon") { context.pin(result); close() } else saveCover(result)
+          +                    } catch (_: Exception) { context.notice("Couldn’t apply this image.") }
+          +                }) { Text(if (mode == "icon") "Pin shortcut" else "Save cover") }
+          +            }
+          +            TextButton(onClick = ::close) { Text("Cancel", color = Color.White) }
+          +        }
+          +    }
+          +}
+          +
+          +internal fun cropRect(image: Bitmap, zoom: Float, x: Float, y: Float): Rect {
+          +    val side = (minOf(image.width, image.height) / zoom).toInt().coerceAtLeast(1)
+          +    val left = ((image.width - side) * x).toInt()
+          +    val top = ((image.height - side) * y).toInt()
+          +    return Rect(left, top, left + side, top + side)
+          +}
+          +
+          +@Composable
+          +internal fun SongStory(title: String, artist: String, url: String?, albumId: String?,
+          +                       entry: @Composable (() -> Unit) -> Unit) {
+          +    var open by remember(title, artist) { mutableStateOf(false) }
+          +    entry { open = true }
+          +    if (open) Story(title, artist, "", savedCover(albumId?.let { "album:$it" }) ?: url) { open = false }
+          +}
+          diff --git a/app/src/main/java/com/music/bitchord/ui/plus/Story.kt b/app/src/main/java/com/music/bitchord/ui/plus/Story.kt
+          new file mode 100644
+          index 0000000..6d7a2a0
+          --- /dev/null
+          +++ b/app/src/main/java/com/music/bitchord/ui/plus/Story.kt
+          @@ -0,0 +1,150 @@
+          +package com.music.bitchord.ui.plus
+          +
+          +import android.content.*
+          +import android.graphics.*
+          +import android.text.Layout
+          +import android.text.StaticLayout
+          +import android.text.TextPaint
+          +import android.text.TextUtils
+          +import androidx.activity.compose.rememberLauncherForActivityResult
+          +import androidx.activity.result.contract.ActivityResultContracts
+          +import androidx.compose.foundation.Image
+          +import androidx.compose.foundation.layout.*
+          +import androidx.compose.material3.*
+          +import androidx.compose.runtime.*
+          +import androidx.compose.ui.Modifier
+          +import androidx.compose.ui.graphics.asImageBitmap
+          +import androidx.compose.ui.platform.LocalContext
+          +import androidx.compose.ui.unit.dp
+          +import androidx.core.content.FileProvider
+          +import kotlinx.coroutines.*
+          +import java.io.File
+          +import java.util.UUID
+          +
+          +@Composable
+          +internal fun Story(title: String, artist: String, meta: String, model: Any?, close: () -> Unit) {
+          +    val context = LocalContext.current
+          +    val scope = rememberCoroutineScope()
+          +    var art by remember(model) { mutableStateOf(model) }
+          +    var dark by remember { mutableStateOf(false) }
+          +    var serif by remember { mutableStateOf(false) }
+          +    var position by remember { mutableFloatStateOf(.5f) }
+          +    var busy by remember { mutableStateOf(false) }
+          +    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) {
+          +        if (it != null) art = it
+          +    }
+          +    Glass(close) {
+          +        Text("Story preview", style = MaterialTheme.typography.titleLarge)
+          +        Artwork(art) { bitmap ->
+          +            val style = Style(title, artist, meta, dark, serif, position)
+          +            val preview = remember(bitmap, style) { render(bitmap, style, 360).asImageBitmap() }
+          +            Image(preview, "Story for $title", Modifier.height(304.dp).aspectRatio(9f / 16))
+          +            Row {
+          +                FilterChip(dark, { dark = !dark }, { Text("Midnight") })
+          +                Spacer(Modifier.width(8.dp))
+          +                FilterChip(serif, { serif = !serif }, { Text("Serif") })
+          +            }
+          +            Text("Artwork position")
+          +            Slider(position, { position = it })
+          +            fun send(instagram: Boolean) {
+          +                if (busy) return
+          +                busy = true
+          +                scope.launch {
+          +                    try {
+          +                        val uri = withContext(Dispatchers.IO) {
+          +                            val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+          +                            dir.listFiles()?.filter { it.name.startsWith("plus-story-") &&
+          +                                System.currentTimeMillis() - it.lastModified() > 86400000L }?.forEach { it.delete() }
+          +                            val out = File(dir, "plus-story-${UUID.randomUUID()}.png")
+          +                            out.outputStream().use { check(render(bitmap, style, 1080).compress(Bitmap.CompressFormat.PNG, 100, it)) }
+          +                            FileProvider.getUriForFile(context, context.packageName + ".fileprovider", out)
+          +                        }
+          +                        val clip = ClipData.newUri(context.contentResolver, "Story", uri)
+          +                        if (instagram) {
+          +                            try {
+          +                                val intent = Intent("com.instagram.share.ADD_TO_STORY")
+          +                                    .setPackage("com.instagram.android").setDataAndType(uri, "image/png")
+          +                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          +                                intent.clipData = clip
+          +                                val appId = com.music.bitchord.BuildConfig.PLUS_META_APP_ID
+          +                                if (!appId.isNullOrBlank()) intent.putExtra("source_application", appId)
+          +                                context.startActivity(intent)
+          +                                return@launch
+          +                            } catch (_: ActivityNotFoundException) { }
+          +                            catch (_: SecurityException) { }
+          +                        }
+          +                        val share = Intent(Intent.ACTION_SEND).setType("image/png")
+          +                            .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          +                        share.clipData = clip
+          +                        context.startActivity(Intent.createChooser(share, "Share Story"))
+          +                    } catch (e: CancellationException) { throw e }
+          +                    catch (_: Exception) { context.notice("Couldn’t share. Try another image or sharing app.") }
+          +                    finally { busy = false }
+          +                }
+          +            }
+          +            Row {
+          +                Button(enabled = !busy, onClick = { send(true) }) { Text("Instagram") }
+          +                Spacer(Modifier.width(6.dp))
+          +                Button(enabled = !busy, onClick = { send(false) }) { Text("More") }
+          +            }
+          +        }
+          +        TextButton(onClick = { picker.launch("image/*") }) {
+          +            Text("Choose Story photo", color = androidx.compose.ui.graphics.Color.White)
+          +        }
+          +        TextButton(onClick = close) { Text("Close", color = androidx.compose.ui.graphics.Color.White) }
+          +    }
+          +}
+          +
+          +private data class Style(val title: String, val artist: String, val meta: String,
+          +                         val dark: Boolean, val serif: Boolean, val position: Float)
+          +
+          +private fun render(art: Bitmap, style: Style, width: Int): Bitmap {
+          +    val result = Bitmap.createBitmap(width, width * 16 / 9, Bitmap.Config.ARGB_8888)
+          +    val canvas = Canvas(result)
+          +    canvas.scale(width / 1080f, width / 1080f)
+          +    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+          +    val tiny = Bitmap.createScaledBitmap(art, 5, 5, true)
+          +    canvas.drawColor(0xff11121a.toInt())
+          +    canvas.drawBitmap(tiny, null, RectF(-300f,-400f,1380f,2320f), paint)
+          +    paint.shader = LinearGradient(0f,0f,240f,1920f,
+          +        if (style.dark) 0xbc080813.toInt() else 0x4106060c,
+          +        0xef090910.toInt(), Shader.TileMode.CLAMP)
+          +    canvas.drawRect(0f,0f,1080f,1920f,paint)
+          +    paint.shader = null
+          +    val top = 266f + 222f * style.position
+          +    val rect = RectF(124f, top, 956f, top+832f)
+          +    val path = Path().apply { addRoundRect(rect, 36f, 36f, Path.Direction.CW) }
+          +    paint.color = 0xff181820.toInt()
+          +    paint.setShadowLayer(50f,0f,26f,0x66000000)
+          +    canvas.drawPath(path,paint)
+          +    paint.clearShadowLayer()
+          +    canvas.save()
+          +    canvas.clipPath(path)
+          +    canvas.drawBitmap(art,cropRect(art,1f,.5f,.5f),rect,paint)
+          +    canvas.restore()
+          +    paint.style = Paint.Style.STROKE
+          +    paint.strokeWidth = 2f
+          +    paint.color = 0x44ffffff
+          +    canvas.drawPath(path,paint)
+          +    fun line(value: String, y: Float, size: Float, alpha: Int, bold: Boolean = false): Float {
+          +        val text = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+          +            color = Color.argb(alpha,255,255,255)
+          +            textSize = size
+          +            typeface = Typeface.create(if (bold && style.serif) "serif" else "sans-serif",
+          +                if (bold) Typeface.BOLD else Typeface.NORMAL)
+          +        }
+          +        val layout = StaticLayout.Builder.obtain(value,0,value.length,text,900)
+          +            .setAlignment(Layout.Alignment.ALIGN_CENTER).setIncludePad(false)
+          +            .setMaxLines(if (bold) 2 else 1).setEllipsize(TextUtils.TruncateAt.END).build()
+          +        canvas.save()
+          +        canvas.translate(90f,y)
+          +        layout.draw(canvas)
+          +        canvas.restore()
+          +        return y + layout.height
+          +    }
+          +    val end = line(style.title,top+883f,61f,255,true)
+          +    val artistEnd = line(style.artist,end+12f,43f,225)
+          +    line(style.meta,artistEnd+10f,30f,180)
+          +    line("♫   BitChord Plus",1690f,32f,216)
+          +    return result
+          +}
+          diff --git a/app/src/main/java/com/music/bitchord/ui/screens/DetailScreen.kt b/app/src/main/java/com/music/bitchord/ui/screens/DetailScreen.kt
+          index fe0ca45..14a2c7c 100644
+          --- a/app/src/main/java/com/music/bitchord/ui/screens/DetailScreen.kt
+          +++ b/app/src/main/java/com/music/bitchord/ui/screens/DetailScreen.kt
+          @@ -436,8 +436,14 @@ fun DetailScreen(
+                       if (signature != null) return@LaunchedEffect
+                   }
+               }
+          +    val plusKey = when (page.type) {
+          +        BrowseType.ALBUM -> "album:"
+          +        BrowseType.PLAYLIST -> "playlist:"
+          +        else -> ""
+          +    }.takeIf { it.isNotEmpty() && page.browseId.isNotBlank() }?.plus(page.browseId)
+          +    val custom = com.music.bitchord.ui.plus.savedCover(plusKey)
+               val palette = rememberArtworkPalette(
+          -        imageUrl = appleArt?.heroUrl ?: page.thumbnailUrl,
+          +        imageUrl = custom?.toURI()?.toString() ?: appleArt?.heroUrl ?: page.thumbnailUrl,
+                   keyColors = appleArt?.keyColors(),
+               )
+           
+          @@ -594,6 +600,7 @@ fun DetailScreen(
+                               ArtistHeader(page = page, palette = palette, artHeight = artHeight, appleArt = appleArt, signature = signature)
+                           } else {
+                               ReleaseHeader(
+          +                        plusKey = plusKey, custom = custom,
+                                   page = page,
+                                   palette = palette,
+                                   sleeveSize = sleeveSize,
+          @@ -919,6 +926,8 @@ fun DetailScreen(
+            */
+           @Composable
+           private fun ReleaseHeader(
+          +    plusKey: String?,
+          +    custom: java.io.File?,
+               page: DetailPage,
+               palette: ArtworkPalette,
+               sleeveSize: Dp,
+          @@ -942,10 +951,12 @@ private fun ReleaseHeader(
+               // the first one speaks for the whole page, the same source the rows'
+               // own long-press "Open artist" already reads from.
+               val artist = songs.firstOrNull()
+          -    var artFailed by remember(page.thumbnailUrl) { mutableStateOf(false) }
+          +    val coverModel = custom ?: page.thumbnailUrl.artworkAt(HEADER_ART_PX)
+          +    val visibleClip = canvas.takeIf { custom == null }
+          +    var artFailed by remember(coverModel) { mutableStateOf(false) }
+               // A placeholder is a sleeve or it is nothing, as on the player: blown out
+               // to the page's width it would only tint the top of the screen.
+          -    val bleed = fullBleed && page.thumbnailUrl != null && !artFailed
+          +    val bleed = fullBleed && coverModel != null && !artFailed
+           
+               Column(
+                   modifier = Modifier
+          @@ -968,9 +979,9 @@ private fun ReleaseHeader(
+                               }
+                               .aspectRatio(1f),
+                       ) {
+          -                var canvasCover by remember(canvas) { mutableStateOf(0f) }
+          +                var canvasCover by remember(visibleClip) { mutableStateOf(0f) }
+                           AsyncImage(
+          -                    model = page.thumbnailUrl.artworkAt(HEADER_ART_PX),
+          +                    model = coverModel,
+                               contentDescription = null,
+                               contentScale = ContentScale.Crop,
+                               onState = { artFailed = it is AsyncImagePainter.State.Error },
+          @@ -1004,7 +1015,7 @@ private fun ReleaseHeader(
+                           )
+                           // Beside the still rather than inside its layer: a clip's
+                           // TextureView takes no Compose mask, so it dissolves itself.
+          -                canvas?.let { clip ->
+          +                visibleClip?.let { clip ->
+                               CanvasArtworkPlayer(
+                                   canvas = clip,
+                                   isPlaying = true,
+          @@ -1026,7 +1037,7 @@ private fun ReleaseHeader(
+                       // placeholder sleeve rather than an empty square. Not shown while a
+                       // real one is still on its way, so a loading cover doesn't flash
+                       // a glyph first.
+          -            if (page.thumbnailUrl == null || artFailed) {
+          +            if (coverModel == null || artFailed) {
+                           CoverPlaceholder(
+                               icon = page.placeholderIcon(),
+                               base = palette.elevated,
+          @@ -1035,7 +1046,7 @@ private fun ReleaseHeader(
+                           )
+                       }
+                       AsyncImage(
+          -                model = page.thumbnailUrl.artworkAt(HEADER_ART_PX),
+          +                model = coverModel,
+                           contentDescription = null,
+                           contentScale = ContentScale.Crop,
+                           onState = { artFailed = it is AsyncImagePainter.State.Error },
+          @@ -1044,7 +1055,7 @@ private fun ReleaseHeader(
+                       // Animated cover art, inside the same frame. Always running:
+                       // unlike the player's sleeve there is no transport here to follow,
+                       // and the page is only up while it's being read.
+          -            canvas?.let { clip ->
+          +            visibleClip?.let { clip ->
+                           CanvasArtworkPlayer(
+                               canvas = clip,
+                               isPlaying = true,
+          @@ -1101,6 +1112,12 @@ private fun ReleaseHeader(
+                       )
+                   }
+           
+          +        if (plusKey != null) {
+          +            com.music.bitchord.ui.plus.ReleaseTools(
+          +                plusKey, page.title, credit, meta, coverModel, custom != null, palette.onBackground
+          +            )
+          +        }
+          +
+                   if (songs.isNotEmpty()) {
+                       // Only where YouTube said the release can be saved and the caller
+                       // is willing to take the write — see [onToggleLibrary].
+          PLUS_END
+          if git apply --reverse --check "$RUNNER_TEMP/plus.patch" 2>/dev/null; then
+            echo 'Plus is already installed'
+          else
+            git apply --check "$RUNNER_TEMP/plus.patch"
+            git apply "$RUNNER_TEMP/plus.patch"
+          fi
+          git diff --check
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Set up Android
+        run: |
+          sdkmanager 'platforms;android-37' 'cmake;3.22.1'
+          chmod +x gradlew
+          printf 'LASTFM_API_KEY=\nLASTFM_SECRET=\nLISTEN_TOGETHER_SERVER=\nADDON_AUTH_SERVER=\n' > local.properties
+      - name: Build Plus
+        env:
+          META_APP_ID: ${{ vars.META_APP_ID }}
+        run: ./gradlew :app:assembleDevDebug --stacktrace --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-Plus
+          path: app/build/outputs/apk/dev/debug/**/*.apk
+          if-no-files-found: error
