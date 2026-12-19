@@ -584,9 +584,12 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
+      - name: Install Android command-line tools
+        uses: android-actions/setup-android@v3
       - name: Set up Android
         run: |
-          sdkmanager 'platforms;android-37' 'cmake;3.22.1'
+          command -v sdkmanager
+          sdkmanager --channel=3 'platforms;android-37' 'cmake;3.22.1'
           chmod +x gradlew
           printf 'LASTFM_API_KEY=\nLASTFM_SECRET=\nLISTEN_TOGETHER_SERVER=\nADDON_AUTH_SERVER=\n' > local.properties
       - name: Build Plus
